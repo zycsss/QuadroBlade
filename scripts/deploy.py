@@ -147,11 +147,11 @@ def main(
         verdict, detail = "ERROR", f"{type(e).__name__}: {e}"
         raise
     finally:
+        env.close()  # Stop the drone first; the recorder keeps its own copies.
         if recorder is not None:
             _save_recording(recorder, config_name, config, log_dir, verdict, detail)
         if viewer is not None:
             viewer.close()
-        env.close()
 
 
 def _verdict(obs: dict, terminated: bool, truncated: bool, controller_finished: bool) -> tuple:
