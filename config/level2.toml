@@ -5,6 +5,7 @@
 # | `level2.toml`       | *Yes*                          | *Yes*                       | *No*              | Learning, re-planning |
 [controller]
 file = "rl_scene.py" # Put your controller file name here. Specifying a controller as argument to scripts will override this setting. Controllers are located in `lsy_drone_racing/control/`
+style_set = "stable" # Style policies for levels 2 and 3: "stable" (finishes more races) or "fast" (quicker laps). --style_set overrides it.
 
 [deploy]
 ### Settings only relevant for deployment
@@ -16,7 +17,7 @@ check_drone_start_pos = true
 real_track_objects = true
 
 [[deploy.drones]]
-id = 2
+id = 1
 channel = 80
 drone = "cf21B_500"                        # Model of the drone, i.e., cf2x_L250, cf2x_P250, cf2x_T500, cf21B_500. For this course, we use cf21B_500
 

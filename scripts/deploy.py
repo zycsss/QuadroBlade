@@ -2,7 +2,11 @@
 
 Usage:
 
-python deploy.py <path/to/controller.py> <path/to/config.toml>
+python deploy.py --config level2.toml [--controller rl_scene.py] [--style_set fast]
+
+Every flight is recorded to ``logs/deploy_<config>_<date>_<time>.npz`` (and a ``.json`` summary),
+which `replay_site` plays back: ``pixi run python replay_site/serve.py``. ``--norecord`` turns it
+off.
 
 """
 
@@ -19,15 +23,25 @@ import rclpy
 
 from lsy_drone_racing.envs.race_core import RaceCoreEnv
 from lsy_drone_racing.utils import load_config, load_controller
+from lsy_drone_racing.utils.deploy_log import FlightRecorder
 from lsy_drone_racing.utils.deploy_viewer import DeployViewer
 
 if TYPE_CHECKING:
+    from ml_collections import ConfigDict
+
     from lsy_drone_racing.envs.real_race_env import RealDroneRaceEnv
 
 logger = logging.getLogger(__name__)
 
 
-def main(config: str = "level2.toml", controller: str | None = None, render: bool = False):
+def main(
+    config: str = "level2.toml",
+    controller: str | None = None,
+    render: bool = False,
+    style_set: str | None = None,
+    record: bool = True,
+    log_dir: str = "logs",
+):
     """Deployment script to run the controller on the real drone.
 
     Args:
@@ -35,11 +49,22 @@ def main(config: str = "level2.toml", controller: str | None = None, render: boo
         controller: The name of the controller file in `lsy_drone_racing/control/` or None. If None,
          the controller specified in the config file is used.
         render: Show a live MuJoCo window that mirrors the real race from mocap data.
+        style_set: The style policies `rl_scene.py` flies on levels 2 and 3, ``"stable"`` or
+            ``"fast"``. Overrides ``controller.style_set`` in the config; if neither is given, the
+            controller's default (``"stable"``) is used.
+        record: Record the flight for `replay_site`. Saved also when the flight ends in an error
+            or Ctrl-C.
+        log_dir: Where the recording goes, relative to the repository root unless absolute.
     """
     rclpy.init()
+    config_name = config
     config = load_config(Path(__file__).parents[1] / "config" / config)
     if controller is not None:
         config.controller.file = controller
+    if style_set is not None:
+        if style_set not in ("stable", "fast"):
+            raise ValueError(f"style_set must be 'stable' or 'fast', not {style_set!r}")
+        config.controller.style_set = style_set
 
     env: RealDroneRaceEnv = gymnasium.make(
         "RealDroneRacing-v0",
@@ -52,6 +77,8 @@ def main(config: str = "level2.toml", controller: str | None = None, render: boo
         control_mode=config.env.control_mode,
     )
     viewer = None
+    recorder: FlightRecorder | None = None
+    verdict, detail = "INTERRUPTED", "the flight ended before the loop finished"
     try:
         if render:
             viewer_sim_config = config.sim.copy_and_resolve_references()
@@ -86,12 +113,16 @@ def main(config: str = "level2.toml", controller: str | None = None, render: boo
         controller_path = control_path / config.controller.file
         controller_cls = load_controller(controller_path)
         controller = controller_cls(obs, info, config)
+        if record:
+            recorder = FlightRecorder(env.unwrapped, config, controller)
         start_time = time.perf_counter()
         while rclpy.ok():
             t_loop = time.perf_counter()
             obs, info = env.unwrapped.obs(), env.unwrapped.info()
             obs = {k: v[0] for k, v in obs.items()}
             action = controller.compute_control(obs, info)
+            if recorder is not None:
+                recorder.record(obs, action)
             next_obs, reward, terminated, truncated, info = env.step(action)
             if render:
                 viewer.update(next_obs["pos"], next_obs["quat"])
@@ -99,6 +130,7 @@ def main(config: str = "level2.toml", controller: str | None = None, render: boo
                 action, next_obs, reward, terminated, truncated, info
             )
             if terminated or truncated or controller_finished:
+                verdict, detail = _verdict(next_obs, terminated, truncated, controller_finished)
                 break
             if (dt := (time.perf_counter() - t_loop)) < (1 / config.env.freq):
                 time.sleep(1 / config.env.freq - dt)
@@ -108,10 +140,60 @@ def main(config: str = "level2.toml", controller: str | None = None, render: boo
         ep_time = time.perf_counter() - start_time
         finished_track = next_obs["n_gates_passed"] == next_obs["gate_sequence"].shape[0]
         logger.info(f"Track time: {ep_time:.3f}s" if finished_track else "Task not completed")
+    except KeyboardInterrupt:
+        verdict, detail = "INTERRUPTED", "stopped with Ctrl-C"
+        raise
+    except Exception as e:
+        verdict, detail = "ERROR", f"{type(e).__name__}: {e}"
+        raise
     finally:
+        if recorder is not None:
+            _save_recording(recorder, config_name, config, log_dir, verdict, detail)
         if viewer is not None:
             viewer.close()
         env.close()
+
+
+def _verdict(obs: dict, terminated: bool, truncated: bool, controller_finished: bool) -> tuple:
+    """How a flight that left the loop normally ended, and why."""
+    passed, required = int(obs["n_gates_passed"]), int(obs["gate_sequence"].shape[0])
+    if passed == required:
+        return "FINISHED", f"passed all {required} gates"
+    if truncated:
+        return "TIMEOUT", f"passed {passed}/{required} gates before the time limit"
+    if terminated:
+        return "TERMINATED", f"passed {passed}/{required} gates (left the bounds or crashed)"
+    if controller_finished:
+        return "CONTROLLER_STOPPED", f"the controller stopped after {passed}/{required} gates"
+    return "INTERRUPTED", f"ROS shut down after {passed}/{required} gates"
+
+
+def _save_recording(
+    recorder: FlightRecorder,
+    config_name: str,
+    config: ConfigDict,
+    log_dir: str,
+    verdict: str,
+    detail: str,
+):
+    """Save the flight next to the other run logs; a failure here must not hide the flight's own."""
+    try:
+        directory = Path(log_dir)
+        if not directory.is_absolute():
+            directory = Path(__file__).parents[1] / directory
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        name = f"deploy_{Path(config_name).stem}_{Path(config.controller.file).stem}_{stamp}.npz"
+        meta = {
+            "config": config_name,
+            "controller": config.controller.file,
+            "style_set": config.controller.get("style_set"),
+            "drone": dict(config.deploy.drones[0]),
+        }
+        path = recorder.save(directory / name, verdict, detail, meta)
+        if path is not None:
+            logger.info(f"Flight recorded to {path} ({verdict}); replay with replay_site/serve.py")
+    except Exception as e:
+        logger.error(f"Could not save the flight recording: {e}")
 
 
 if __name__ == "__main__":
