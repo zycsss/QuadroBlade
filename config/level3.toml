@@ -5,6 +5,10 @@
 # | `level3.toml`       | *Yes*                          | *Yes*                       | *Yes*             | Online planning |
 [controller]
 file = "state_controller.py" # Put your controller file name here. Specifying a controller as argument to scripts will override this setting. Controllers are located in `lsy_drone_racing/control/`
+# Other teams' controllers (competitors/import.sh); all three need control_mode = "attitude" in [env]:
+# file = "competitors/k_sss/skyx_racer.py"            # k-sss, RL policy + safety filter
+# file = "competitors/cangel18/mppi_controller.py"    # cAngel18, MPPI
+# file = "competitors/xiaolong_li/sysid_controller.py" # Xiaolong-Li1904, sys-ID flight, not a racer
 
 [deploy]
 ### Settings only relevant for deployment
