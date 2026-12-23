@@ -307,7 +307,8 @@ def init_params(
     return {
         "actor": net(a, (obs_dim, *hidden, ACT_DIM), 0.01),
         "critic": net(c, (obs_dim, *critic_hidden, 1), 1.0),
-        "log_std": jnp.full(ACT_DIM, -1.0),
+        # Not weakly typed, or the first update changes its type and the step is compiled again.
+        "log_std": jnp.full(ACT_DIM, -1.0, dtype=jnp.float32),
     }
 
 

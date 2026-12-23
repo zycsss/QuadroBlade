@@ -190,6 +190,17 @@ def test_guide_stays_between_the_gates():
     assert index[0] == 40
 
 
+def test_guide_runs_on_after_the_last_gate():
+    """Once every gate is passed, the place moves on past the last gate, as training needs."""
+    lib = _library()
+    # 0.3 m past the last gate, which bead 100 crosses.
+    pos = np.array([[0.3, 0.0, 1.0]])
+    stuck, _ = advance_scene_guide(pos, np.array([98]), np.array([1]), np.array([0]), lib)
+    through, _ = advance_scene_guide(pos, np.array([98]), np.array([2]), np.array([0]), lib)
+    assert stuck[0] == 100
+    assert through[0] == 106
+
+
 def test_heading_follows_the_guide():
     """The frame points along the guide."""
     lib = _library(0.7)

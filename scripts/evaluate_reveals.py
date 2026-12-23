@@ -162,6 +162,12 @@ def fly(job: tuple) -> dict:
     n_gates = len(true["gates_pos"])
     revealed_at = np.full(n_gates + len(true["obstacles_pos"]), np.nan)
     passes, finished, end_time, cause, hit = 0, False, 0.0, "too slow", None
+    # The last pass: its gate's true frame, which side of it the drone was on when the pass before
+    # was made, and how fast it went through, along the passing axis.
+    last_gate = int(lib.sequence[-1])
+    last_axis = Rotation.from_quat(true["gates_quat"][last_gate]).as_matrix()[:, 0]
+    last_axis = last_axis * float(lib.directions[-1])
+    behind_last, last_speed, last_accel = None, None, None
     for tick in range(int(RACE_SECONDS * config.env.freq)):
         seen = np.r_[
             np.asarray(obs["gates_visited"], bool), np.asarray(obs["obstacles_visited"], bool)
@@ -170,9 +176,16 @@ def fly(job: tuple) -> dict:
         action = controller.compute_control(obs | true if full_sensor else obs, info)
         before = obs
         obs, _, terminated, truncated, info = env.step(action)
-        passes = int(obs["n_gates_passed"])
+        new_passes = int(obs["n_gates_passed"])
+        if new_passes == len(lib.sequence) - 1 and passes < new_passes:
+            offset = np.asarray(obs["pos"], float) - true["gates_pos"][last_gate]
+            behind_last = bool(offset @ last_axis > 0.0)
+        passes = new_passes
         end_time = (tick + 1) / config.env.freq
         if passes >= len(lib.sequence):
+            vel_before = np.asarray(before["vel"], float) @ last_axis
+            last_speed = float(np.asarray(obs["vel"], float) @ last_axis)
+            last_accel = float((last_speed - vel_before) * config.env.freq)
             finished, cause = True, "finished"
             break
         if terminated or truncated:
@@ -215,6 +228,9 @@ def fly(job: tuple) -> dict:
         "replan_ms": replan_ms,
         "style_ticks": controller.style_ticks.tolist(),
         "last_style": int(controller._style),
+        "behind_last": behind_last,
+        "last_speed": last_speed,
+        "last_accel": last_accel,
     }
 
 

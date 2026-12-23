@@ -31,7 +31,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from lsy_drone_racing.control.topt_planner import PlannerConfig, Track, _guess_waypoints
-from lsy_drone_racing.control.track_geometry import GATE_BOXES
+from lsy_drone_racing.control.track_geometry import GATE_BOXES, GATE_FRAME_HALF
 from lsy_drone_racing.utils.race_policy import (
     DRONE_SPHERE_HEIGHT,
     DRONE_SPHERE_RADIUS,
@@ -623,6 +623,33 @@ def required_thrust(
 # endregion
 
 
+#: Least speed along the gate's axis of a pass whose path went back through that gate [m/s].
+CREEP_SPEED = 0.5
+
+
+def wrong_way_passes(trajectory: SimpleNamespace, track: Track) -> int:
+    """Return how many passes of a plan go through their gate the wrong way.
+
+    A pass is wrong if its velocity does not point along the gate's direction, or if on the way to
+    it the path goes back through that gate's frame and then passes slower than `CREEP_SPEED`.
+    The solver only penalizes the direction softly. A gate approached from behind then came out
+    touching its plane from behind, turning, and creeping through at a few cm/s at the end of the
+    plan: the real drone stopped in the gate. Going back through the gate and passing it at speed
+    is fine.
+    """
+    wrong, start = 0, 0
+    for i, row in enumerate(trajectory.crossings):
+        gate = track.sequence[i]
+        local = (trajectory.pos[start : row + 1] - track.gates_pos[gate]) @ track.gates_rot[gate]
+        x = local[:, 0] * track.directions[i]
+        inside = (np.abs(local[1:, 1:]) < GATE_FRAME_HALF).all(axis=1)
+        went_back = ((x[:-1] > 0.0) & (x[1:] <= 0.0) & inside).any()
+        along = trajectory.vel[row] @ track.normal(i)
+        wrong += int(bool(went_back and along < CREEP_SPEED) or along <= 0.0)
+        start = row
+    return wrong
+
+
 @dataclass
 class FastPlan:
     """A fast plan and how it went.
@@ -633,8 +660,10 @@ class FastPlan:
         pole_gap: Least free distance of the guide to the poles [m].
         gate_gap: Least free distance of the guide to the gates [m].
         inside: Whether the path stays inside the arena.
-        clear: Whether the guide stays inside and keeps at least ``required_gap`` from everything.
+        clear: Whether the guide stays inside, keeps at least ``required_gap`` from everything and
+            goes through every gate the right way.
         timing_ms: Milliseconds of ``route``, ``solve``, ``sample`` and ``check``.
+        wrong_way: Passes that go through their gate the wrong way (`wrong_way_passes`).
     """
 
     trajectory: SimpleNamespace
@@ -644,6 +673,7 @@ class FastPlan:
     inside: bool
     clear: bool
     timing_ms: dict[str, float]
+    wrong_way: int = 0
 
 
 def plan_guide(
@@ -740,6 +770,7 @@ def plan_fast(
     )
     t3 = time.perf_counter()
     pole_gap, gate_gap = guide_gaps(trajectory, track)
+    wrong_way = wrong_way_passes(trajectory, track)
     inside = bool(
         np.all(trajectory.pos >= config.arena_low) and np.all(trajectory.pos <= config.arena_high)
     )
@@ -750,13 +781,14 @@ def plan_fast(
         pole_gap=pole_gap,
         gate_gap=gate_gap,
         inside=inside,
-        clear=bool(inside and min(pole_gap, gate_gap) >= required_gap),
+        clear=bool(inside and min(pole_gap, gate_gap) >= required_gap and wrong_way == 0),
         timing_ms={
             "route": (t1 - t0) * 1e3,
             "solve": (t2 - t1) * 1e3,
             "sample": (t3 - t2) * 1e3,
             "check": (t4 - t3) * 1e3,
         },
+        wrong_way=wrong_way,
     )
 
 

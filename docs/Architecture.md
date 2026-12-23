@@ -219,8 +219,15 @@ because level 3 keeps poles 0.8 m from gates and level 2 has them closer. The wh
 - All directions are in a frame that turns with the guide, so a scene looks the same whichever way it
   faces. The drone stays at zero yaw, and the output's thrust axis is turned back into the world.
 
-**Network and reward** match `RLRace`: 2 x 64, the same reward terms, and a real ending at the last
-pass.
+**Network and reward** match `RLRace`: 2 x 64, the same reward terms, and a real ending after the
+last pass. The episode ends, and the finish reward is paid, only once the drone is `--finish_depth`
+(0.3 m) past the last gate's plane. Until then, getting closer means getting further through the gate,
+and the guide runs on past it. Policies trained to end at the plane itself only just reached it.
+Real drones are a little slower than the simulated one, so after turning back to come through the
+last gate from behind, they often stopped short of the plane. The style selector uses the same
+ending. Asked for from the first iteration, the depth was rarely reached early on and the policy
+learned to hover, so it grows from 0 over the first `--finish_ramp` (3000) iterations; lap checks always
+ask for all of it. Policies trained before this change still end at the plane.
 
 **Training episodes:** 25% start on the ground and the rest along the guide. Starts that touch something
 are redrawn. Mass, inertia and the random force follow level 2. `--randomize` scales the shifts of gates,
@@ -396,7 +403,7 @@ does not fly well on solved guides, and `rl_scene.npz` loses finishes on runtime
 | Route | `topt_planner._guess_waypoints`, without the points before and behind gates that no detour moved |
 | Speeds | A shortest-path search over a grid of speeds along the route at each waypoint |
 | Refine | Adam steps on the waypoints and velocities: total time plus a squared hinge on clearance, floor, walls and the gate crossing angle. Gates stay fixed |
-| Check | The true collision shapes on the guide's beads, and the arena |
+| Check | The true collision shapes on the guide's beads, the arena, and the direction of every pass (`wrong_way_passes`) |
 
 - **Segments:** bang-bang per axis, in closed form. The time is stretched until the axes together fit the
   thrust and tilt limits. Drag and jerk are not modelled, so `required_thrust` measures what a plan asks
@@ -405,6 +412,13 @@ does not fly well on solved guides, and `rl_scene.npz` loses finishes on runtime
   function of fixed size, padded to 32 waypoints with 320 clearance samples. Samples are shared out by
   each segment's current length.
 - **Retries:** `plan_guide` tries up to 4 routes until one passes its check, and `plan_fast` is one try.
+- **Passes from behind:** the crossing angle is only a soft penalty. A gate approached from behind could come out
+  touching its plane from behind, then creeping through at 0.05-0.5 m/s at the end of the plan. These plans
+  passed the check, and the drone stopped in the gate. The check now fails a pass whose path went back through
+  the gate's frame and then passes slower than 0.5 m/s, or whose velocity points backwards. The retry that keeps
+  the points before and behind gates then comes round to the front. On real level 3, `stable` `safety_first`
+  went from 112/128 to 113/128 at 7.52 s; all 22 approaches from behind finished, the slowest last pass at 1.21 m/s
+  instead of 0.11 m/s.
 - **Output:** `pos`, `vel`, `acc`, `time` and `crossings`, which `guide_arrays` and `load_library` accept.
 
 - **Attitude:** `smooth_velocities` averages a plan's velocities over a window before they become a

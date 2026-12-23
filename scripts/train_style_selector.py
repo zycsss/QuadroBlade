@@ -254,13 +254,13 @@ class Carry(NamedTuple):
 
 def make_flight(env: SceneEnv, styles: Styles, cfg: dict, benders: Benders | None = None) -> Any:
     """Return a function flying one step with each world's style, and the race reward."""
-    count = env.lib.sequence.shape[0]
 
     def step(state: Any, style: jax.Array, pilots: Pilots | None) -> tuple:
         _, proposals, pilots = propose(env, styles, benders, state, pilots)
         u = proposals[jnp.arange(env.n), style]
         new, _, term, trunc, _ = env.step(state, u, chosen_bend(pilots, style))
-        finished = new.passed >= count
+        # The env finishes a lap once the drone is through the last gate, not at its plane.
+        finished = new.finished
         crashed = term & ~finished
         reward = (
             cfg["gate"] * (new.passed - state.passed)

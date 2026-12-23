@@ -28,6 +28,7 @@ from lsy_drone_racing.utils.fast_runtime_planner import (
     segment_state,
     segment_time,
     smooth_velocities,
+    wrong_way_passes,
 )
 from lsy_drone_racing.utils.race_policy import clearances
 
@@ -307,3 +308,45 @@ def test_smoothing_turns_a_velocity_step_into_a_ramp():
     assert smoothed[0, 0] == pytest.approx(1.0)
     assert smoothed[-1, 0] == pytest.approx(3.0)
     assert np.abs(np.diff(smoothed[:, 0])).max() < 0.1
+
+
+def _pass_from_behind(x_end: float, speed: float) -> tuple[object, Track]:
+    """Return a path to one gate at the origin that starts behind it, and that gate's track.
+
+    The path goes back through the opening to ``x_end`` in front of the gate, then comes through it
+    the right way at ``speed``.
+    """
+    from types import SimpleNamespace
+
+    back = np.linspace([0.5, 0.0, 1.0], [x_end, 0.0, 1.0], 50)
+    forward = np.linspace([x_end, 0.0, 1.0], [0.0, 0.0, 1.0], 20)[1:]
+    pos = np.r_[back, forward]
+    vel = np.zeros_like(pos)
+    vel[-1] = [speed, 0.0, 0.0]
+    track = Track(
+        np.array([[0.0, 0.0, 1.0]]),
+        np.eye(3)[None],
+        np.zeros((0, 3)),
+        np.array([0]),
+        np.array([1.0]),
+        (False,),
+    )
+    return SimpleNamespace(pos=pos, vel=vel, crossings=np.array([len(pos) - 1])), track
+
+
+def test_creeping_through_a_gate_from_behind_is_the_wrong_way():
+    """Touching a gate's plane from behind and creeping through at the end fails the check."""
+    trajectory, track = _pass_from_behind(-0.01, 0.1)
+    assert wrong_way_passes(trajectory, track) == 1
+
+
+def test_looping_back_through_a_gate_and_passing_at_speed_is_fine():
+    """Going back through the gate is fine when the pass that counts is made at speed."""
+    trajectory, track = _pass_from_behind(-0.6, 1.2)
+    assert wrong_way_passes(trajectory, track) == 0
+
+
+def test_passing_against_the_gate_direction_is_the_wrong_way():
+    """A pass whose velocity points against the gate's direction fails the check."""
+    trajectory, track = _pass_from_behind(-0.6, -1.0)
+    assert wrong_way_passes(trajectory, track) == 1

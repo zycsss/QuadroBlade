@@ -390,6 +390,10 @@ def advance_scene_guide(
 ) -> tuple[NDArray, NDArray]:
     """Move every drone's place on its guide, which stays between its last and its next gate.
 
+    Once every gate is passed, the place may move on along the run-out behind the last one, which
+    training flies until the drone is through that gate. Flight never gets there: the race ends at
+    the last pass.
+
     Args:
         pos: Positions ``(n, 3)``.
         index: Current beads ``(n,)``.
@@ -405,6 +409,7 @@ def advance_scene_guide(
     new, _ = nearest(pos, lib.beads, index, rows)
     low = xp.where(passed > 0, lib.crossings[rows, xp.maximum(passed - 1, 0)], 0)
     high = lib.crossings[rows, xp.minimum(passed, count - 1)]
+    high = xp.where(passed >= count, lib.beads.shape[1] - 1, high)
     new = xp.clip(new, low, high)
     return new, xp.linalg.norm(lib.beads[rows, new] - pos, axis=-1)
 

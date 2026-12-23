@@ -3,7 +3,9 @@
 Every world flies a generated track from `scripts/solve_scene_library.py`, with the race's gates,
 poles, sensor reveal, disturbances, mass and inertia changes, and the rewards of
 `scripts/train_race_policy.py`. An episode starts on the floor or anywhere along the guide, and the
-last pass really ends it, so the critic is never read on a state it does not train on.
+last pass ends it once the drone is `FINISH_DEPTH` through the last gate, so the critic is never
+read on a state it does not train on. Ending at the crossing itself taught the policy to only just
+reach the plane, which a real drone, a little slower than the simulated one, often did not.
 
 The policy that is kept is the one that does best on validation tracks it did not train on. Laps of
 level 2 and level 3 are logged as well, but they choose nothing, so that the final test on level 2
@@ -85,6 +87,10 @@ from lsy_drone_racing.utils.scene_policy import (  # noqa: E402
 
 #: How many places along the guide are tried for a start that touches nothing.
 START_TRIES = 3
+#: How far past the last gate's plane, along its passing axis, the drone must get before the lap
+#: counts as finished in training [m]. The race counts the crossing itself; the margin is for the
+#: real drone, which fell short of the plane on slow passes after turning back to the gate.
+FINISH_DEPTH = 0.3
 
 
 class SceneState(NamedTuple):
@@ -103,6 +109,8 @@ class SceneState(NamedTuple):
     seen_gates: jax.Array
     seen_poles: jax.Array
     scenario: jax.Array
+    finished: jax.Array
+    depth_needed: jax.Array
 
 
 class _Staged(NamedTuple):
@@ -180,6 +188,8 @@ class SceneEnv:
             jnp.zeros((n, gates), dtype=bool),
             jnp.zeros((n, poles), dtype=bool),
             zeros,
+            jnp.zeros(n, dtype=bool),
+            jnp.full(n, self.cfg.get("finish_depth", FINISH_DEPTH), dtype=jnp.float32),
         )
         return self.reset(state, jnp.ones(n, dtype=bool), key, ground, still)
 
@@ -396,6 +406,8 @@ class SceneEnv:
             jnp.where(mask[:, None], seen_gates, state.seen_gates),
             jnp.where(mask[:, None], seen_poles, state.seen_poles),
             jnp.where(mask, scenario, state.scenario),
+            state.finished & ~mask,
+            state.depth_needed,
         )
 
     def _free(
@@ -481,9 +493,16 @@ class SceneEnv:
         passed = state.passed + crossed
         closer = jnp.linalg.norm(state.last_pos - gate_pos, axis=1)
         closer = closer - jnp.linalg.norm(pos - gate_pos, axis=1)
+        # Once the last gate is passed, getting closer means getting further through it.
+        count = lib.sequence.shape[0]
+        axis = state.gates_rot[worlds, gate][:, :, 0] * lib.directions[target][:, None]
+        depth = jnp.sum((pos - gate_pos) * axis, axis=1)
+        last_depth = jnp.sum((state.last_pos - gate_pos) * axis, axis=1)
+        through = state.passed >= count
+        closer = jnp.where(through, depth - last_depth, closer)
         index, guide_error = advance_scene_guide(pos, state.index, passed, state.rows, lib)
         progress = (index - state.index) * SPACING
-        finished = passed >= lib.sequence.shape[0]
+        finished = (passed >= count) & (depth >= state.depth_needed)
 
         poles, frames = scene_clearances(
             body_center(pos, quat), state.gates_pos, state.gates_rot, state.poles, lib
@@ -552,6 +571,7 @@ class SceneEnv:
             ticks=ticks,
             seen_gates=seen_gates,
             seen_poles=seen_poles,
+            finished=finished,
         )
         return new, reward, terminated, truncated, stats
 
@@ -576,8 +596,7 @@ def make_lap_check(env: SceneEnv, ticks: int) -> Any:
             )
             gap = jnp.minimum(poles.min(axis=1), frames.min(axis=1))
             least = jnp.where(gone, least, jnp.minimum(least, gap))
-            done = state.passed >= env.lib.sequence.shape[0]
-            finish_time = jnp.where(done & ~gone, (step + 1) / 50.0, finish_time)
+            finish_time = jnp.where(state.finished & ~gone, (step + 1) / 50.0, finish_time)
             gates = jnp.where(gone, gates, state.passed)
             gone = gone | term | trunc
             return (state, gone, finish_time, gates, least), None
@@ -645,6 +664,8 @@ def main(
     progress: float = 0.0,
     gate: float = 20.0,
     finish: float = 50.0,
+    finish_depth: float = FINISH_DEPTH,
+    finish_ramp: int = 3000,
     crash: float = 20.0,
     hit_margin: float = 0.03,
     obstacle: float = 0.02,
@@ -694,7 +715,11 @@ def main(
         closer: Reward per metre of getting closer to the next gate.
         progress: Reward per metre along the guide, which leads around what stands in the way.
         gate: Reward for passing a gate.
-        finish: Reward for the last pass.
+        finish: Reward for the last pass, paid once the drone is ``finish_depth`` through it.
+        finish_depth: How far past the last gate's plane a lap is finished [m].
+        finish_ramp: Iterations over which the depth training asks for grows from 0 to
+            ``finish_depth``. Asked for from the start, it is rarely reached early on, and the
+            policy learned to hover instead. Lap checks always ask for all of it.
         crash: Penalty for a crash.
         hit_margin: Clearance below which something counts as hit [m].
         obstacle: Weight of the penalty ``sum(exp(-obstacle_scale * d))`` over poles and gates.
@@ -758,6 +783,7 @@ def main(
         progress=progress,
         gate=gate,
         finish=finish,
+        finish_depth=finish_depth,
         crash=weights["crash"],
         hit_margin=weights["hit_margin"],
         obstacle=weights["obstacle"],
@@ -815,6 +841,9 @@ def main(
         )
         timer, done_since = time.time(), 0
         for it in range(iterations + 1):
+            ramp = min(it / finish_ramp, 1.0) if finish_ramp > 0 else 1.0
+            depth = jnp.full(worlds, finish_depth * ramp, dtype=jnp.float32)
+            state = state._replace(depth_needed=depth)
             params, opt, norm, state, stats, key = train_step(params, opt, norm, state, stats, key)
             done_since += 1
             if it % eval_every != 0:
